@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: gofmt, go vet, govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"; echo "$unformatted"; exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: govulncheck
+        # Pinned for reproducibility; run with the latest stable Go, so
+        # standard-library findings refer to that toolchain, not to the
+        # library's minimum Go version. The tool is not a module dependency.
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
+  test:
+    # Native execution on amd64 and arm64 runners. Covers unit, known-answer,
+    # differential, boundary and round-trip tests and the fuzz seed corpus
+    # (go test runs every f.Add seed without fuzzing).
+    name: test (Go ${{ matrix.go }}, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        go: ['1.19.x', oldstable, stable]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: go version && go env GOARCH
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -count=1 -v ./...
+      - name: Allow the Go 1.19 race detector on recent kernels
+        # Older ThreadSanitizer runtimes fail with "unexpected memory mapping"
+        # when the kernel uses 32 bits of mmap randomisation.
+        if: matrix.go == '1.19.x'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: go test -race
+        run: go test -count=1 -race ./...
+      - name: Benchmark smoke run (one iteration, timings not evaluated)
+        if: matrix.go == 'stable'
+        continue-on-error: true
+        run: go test -run='^$' -bench=. -benchtime=1x ./...
+
+  test-386:
+    # Executes the tests as 32-bit x86 code on the amd64 runner (the 64-bit
+    # key arithmetic is then emulated with 32-bit registers).
+    name: test (GOARCH=386, executed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: GOARCH=386 go test -count=1 ./...
+
+  build-s390x:
+    # Big-endian target. This only compiles the package and its tests; the
+    # tests are NOT executed on s390x.
+    name: build (GOARCH=s390x, compile only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: GOARCH=s390x go vet ./...
+      - run: GOARCH=s390x go test -c -o /dev/null .
+
+  fuzz:
+    # Time-limited fuzzing of each target. Benchmarks run only as the
+    # non-blocking smoke run in the test job: timings on shared runners are
+    # too noisy to gate on.
+    name: fuzz (${{ matrix.target }}, 30s)
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzRoundTrip, FuzzEncryptReference, FuzzDecryptReference]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime=30s .
+      - name: Upload failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: testdata/fuzz
